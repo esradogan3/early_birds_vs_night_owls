@@ -1,0 +1,616 @@
+---
+title: "Early Birds vs Night Owls"
+subtitle: "Does bedtime affect mental well-being, even with the same amount of sleep?"
+author: "Esra Dogan"
+date: 2026-12-13
+format:
+  html:
+    toc: true
+    embed-resources: true
+    df-print: kable
+editor: visual
+execute:
+  warning: false
+  message: false
+---
+
+## Introduction
+
+Picture two people who both sleep seven hours a night. One falls asleep at 10 pm and the other at 3 am. Does one of them feel better during the day?
+
+My project asks whether people who go to sleep early report better mental well-being than people who go to sleep late, even when they sleep the same number of hours. I picked this topic because I am curious about how sleep habits shape the way we feel. Most advice about sleep is about how long we sleep. I wanted to see if the time we go to bed also matters. Yin et al. (2023) used NHANES data and found that people whose sleep midpoint was later had more depressive symptoms. In my project I look at bedtime directly and compare people who sleep the same number of hours.
+
+## Data Sources and Workflow
+
+My main data source is the National Health and Nutrition Examination Survey (NHANES) from the CDC. NHANES asks U.S. adults what time they usually go to sleep and wake up, how many hours they sleep, and how often they had depressive symptoms in the past two weeks. These answers are in separate files, so I need to join them by respondent ID.
+
+The project uses two different types of data sources:
+
+1.  **A relational database.** I load the NHANES tables into PostgreSQL and join them with SQL. If PostgreSQL is not available on the computer running the code, the code switches to SQLite, so the project can be reproduced anywhere.
+2.  **A web page.** I scrape the official NHANES documentation pages on the CDC website to get the label of each survey question. I use these labels in my tables and charts.
+
+The workflow follows the usual data science steps: get the data, store and join it, clean and transform it, explore it with charts, and test the main question with a statistical model. At the end I repeat the analysis with an older NHANES cycle to check if the result holds.
+
+## 1. Getting the Data
+
+I use the `nhanesA` package to download three files from the August 2021 to August 2023 NHANES cycle: the sleep questionnaire (`SLQ_L`), the depression screener (`DPQ_L`) and the demographics file (`DEMO_L`). I download the depression screener answers as numbers (0 to 3) instead of text, because I need to add them up later.
+
+```{r}
+library(tidyverse)
+library(nhanesA)
+library(DBI)
+library(broom)
+library(rvest)
+
+# Colors and labels used in all charts
+group_colors <- c(Early = "#F4B942", Middle = "grey65", Late = "#2C3E73")
+group_labels <- c(Early  = "Early birds\n(before 22:00)",
+                  Middle = "Middle\n(22:00 - 23:59)",
+                  Late   = "Night owls\n(midnight or later)")
+
+sleep <- nhanes("SLQ_L")
+mood  <- nhanes("DPQ_L", translated = FALSE)  # answers as 0-3 numbers
+demo  <- nhanes("DEMO_L")
+```
+
+### Question labels from the CDC website
+
+The NHANES files only have short codes like `dpq040` as column names. The CDC has a documentation page for every file that explains each variable. I wrote a small function that reads these pages and collects the variable names and their labels. If the CDC website cannot be reached, the function returns a saved copy of the same labels, so the rest of the report still runs.
+
+```{r}
+# Read a NHANES documentation page from the CDC website and
+# return each variable's name and official label
+scrape_codebook <- function(url) {
+  page <- read_html(url)
+  dls  <- html_elements(page, "dl")      # each variable is described in a <dl> block
+  get_field <- function(dl, field) {
+    dts <- html_text2(html_elements(dl, "dt"))
+    dds <- html_text2(html_elements(dl, "dd"))
+    dds[str_detect(dts, field)][1]
+  }
+  tibble(
+    variable = map_chr(dls, get_field, field = "Variable Name"),
+    label    = map_chr(dls, get_field, field = "SAS Label")
+  ) |>
+    filter(!is.na(variable)) |>
+    mutate(variable = tolower(str_trim(variable)))
+}
+
+# Saved copy of the labels, used only if the CDC website cannot be reached
+dpq_backup <- tibble(
+  variable = c("seqn", "dpq010", "dpq020", "dpq030", "dpq040", "dpq050",
+               "dpq060", "dpq070", "dpq080", "dpq090"),
+  label = c("Respondent sequence number", "Have little interest in doing things",
+            "Feeling down, depressed, or hopeless", "Trouble sleeping or sleeping too much",
+            "Feeling tired or having little energy", "Poor appetite or overeating",
+            "Feeling bad about yourself", "Trouble concentrating on things",
+            "Moving or speaking slowly or too fast", "Thought you would be better off dead"))
+slq_backup <- tibble(
+  variable = c("seqn", "slq300", "slq310", "sld012", "slq320", "slq330", "sld013"),
+  label = c("Respondent sequence number", "Usual sleep time on weekdays or workdays",
+            "Usual wake time on weekdays or workdays", "Sleep hours - weekdays or workdays",
+            "Usual sleep time on weekends", "Usual wake time on weekends",
+            "Sleep hours - weekends"))
+
+labels_scraped <- TRUE   # becomes FALSE if the backup labels are used
+
+dpq_codebook <- tryCatch(
+  scrape_codebook("https://wwwn.cdc.gov/Nchs/Data/Nhanes/Public/2021/DataFiles/DPQ_L.htm"),
+  error = function(e) { labels_scraped <<- FALSE; dpq_backup })
+slq_codebook <- tryCatch(
+  scrape_codebook("https://wwwn.cdc.gov/Nchs/Data/Nhanes/Public/2021/DataFiles/SLQ_L.htm"),
+  error = function(e) { labels_scraped <<- FALSE; slq_backup })
+
+label_note <- if (labels_scraped) {
+  "Question labels scraped from the CDC NHANES documentation page."
+} else {
+  "Question labels from a saved copy of the CDC NHANES documentation (website not reachable)."
+}
+
+slq_codebook
+dpq_codebook
+```
+
+From the sleep file, I use the usual weekday bedtime (`slq300`) and weekday sleep hours (`sld012`). From the depression screener, I use all nine PHQ-9 questions (`dpq010` to `dpq090`).
+
+## 2. Storing and Joining the Data with SQL
+
+I write the three tables into a database and join them there with SQL. The code tries PostgreSQL first. On another computer, where my PostgreSQL database does not exist, it uses SQLite instead. SQLite is a database that lives in a single file, so it does not need a server or a password. The SQL query is the same for both.
+
+```{r}
+con <- tryCatch(
+  dbConnect(RPostgres::Postgres(),
+            dbname   = "nhanes",
+            host     = "localhost",
+            user     = "postgres",
+            password = Sys.getenv("PG_PASSWORD")),
+  error = function(e) {
+    message("PostgreSQL not available - using SQLite instead.")
+    dbConnect(RSQLite::SQLite(), "nhanes.sqlite")
+  }
+)
+
+class(con)   # which database is being used
+
+dbWriteTable(con, "demo",  rename_with(demo,  tolower), overwrite = TRUE)
+dbWriteTable(con, "sleep", rename_with(sleep, tolower), overwrite = TRUE)
+dbWriteTable(con, "mood",  rename_with(mood,  tolower), overwrite = TRUE)
+
+dbListTables(con)
+```
+
+The query keeps only age and gender from the demographics table and joins the three tables on the respondent ID (`seqn`). An inner join keeps only the people who answered all three questionnaires.
+
+```{r}
+nhanes_df <- dbGetQuery(con, "
+  SELECT *
+  FROM (SELECT seqn, ridageyr, riagendr FROM demo) AS d
+  INNER JOIN sleep USING (seqn)
+  INNER JOIN mood  USING (seqn);
+")
+
+dim(nhanes_df)
+```
+
+## 3. Cleaning and Transforming the Data
+
+### Bedtime groups
+
+The bedtime is stored as text, for example `"21:30"`. I turn it into a number of hours (21:30 becomes 21.5). There is one problem with times after midnight: 00:30 becomes 0.5, which looks earlier than 22:00. To fix this, I add 24 to every time before noon, so 00:30 becomes 24.5 and 02:00 becomes 26. Now later bedtimes always have bigger numbers.
+
+I use the cut-offs from Di et al. (2022), who used the same NHANES sleep questions:
+
+| Group       | Weekday bedtime   |
+|-------------|-------------------|
+| Early birds | before 22:00      |
+| Middle      | 22:00 to 23:59    |
+| Night owls  | midnight or later |
+
+People who go to bed between noon and 6 pm are left out. They are most likely shift workers who sleep during the day, and they do not fit these groups. Answers like "Refused" or "Don't know" also become missing.
+
+```{r}
+nhanes_df <- nhanes_df |>
+  mutate(
+    hour   = as.numeric(str_extract(slq300, "^\\d{1,2}")),
+    minute = as.numeric(str_extract(slq300, "(?<=:)\\d{2}")),
+    bed    = hour + minute / 60,                 # 21:30 -> 21.5
+    bed    = if_else(bed < 12, bed + 24, bed),   # 00:30 -> 24.5
+    sleep_group = case_when(
+      bed >= 18 & bed < 22 ~ "Early",
+      bed >= 22 & bed < 24 ~ "Middle",
+      bed >= 24 & bed < 36 ~ "Late"              # midnight to noon
+    ),
+    sleep_group = factor(sleep_group, levels = c("Early", "Middle", "Late"))
+  )
+
+count(nhanes_df, sleep_group)
+```
+
+### Well-being score (PHQ-9)
+
+To measure well-being, I use the PHQ-9, a nine-item depression screening questionnaire. Each question asks how often a problem happened in the past two weeks, from 0 ("not at all") to 3 ("nearly every day"). The total score goes from 0 to 27, and a **higher score means worse well-being**.
+
+Following Kroenke, Spitzer and Williams (2001), the scores can be grouped into five levels: none (0 to 4), mild (5 to 9), moderate (10 to 14), moderately severe (15 to 19) and severe (20 to 27). A score of 10 or higher is the standard cut-off for moderate or worse symptoms. In the original study, this cut-off found major depression with 88% sensitivity and 88% specificity. The PHQ-9 is a screening tool, not a diagnosis, so I talk about "depressive symptoms" and not "depression."
+
+Codes 7 (refused) and 9 (don't know) are not real answers, so I set them to missing. If a person skipped any question, their total score is also missing.
+
+One PHQ-9 question (`dpq030`) asks about trouble sleeping. Since my project is about sleep, this question could make night owls look worse just because of their sleep. To check this, I also calculate a second score without this question.
+
+```{r}
+dpq_items <- c("dpq010", "dpq020", "dpq030", "dpq040", "dpq050",
+               "dpq060", "dpq070", "dpq080", "dpq090")
+
+nhanes_df <- nhanes_df |>
+  mutate(
+    across(all_of(dpq_items), ~ if_else(.x %in% 0:3, .x, NA_real_)),
+    phq9        = rowSums(across(all_of(dpq_items))),                     # 0-27
+    phq_nosleep = rowSums(across(all_of(setdiff(dpq_items, "dpq030")))),  # 0-24
+    depressed   = phq9 >= 10
+  )
+
+plot_df <- nhanes_df |> filter(!is.na(sleep_group), !is.na(phq9))
+
+group_summary <- plot_df |>
+  group_by(sleep_group) |>
+  summarise(
+    n             = n(),
+    mean_phq9     = round(mean(phq9), 2),
+    mean_nosleep  = round(mean(phq_nosleep), 2),
+    pct_depressed = round(100 * mean(depressed), 1)
+  )
+
+group_summary
+```
+
+```{r}
+#| echo: false
+gs <- function(group, col) group_summary[[col]][group_summary$sleep_group == group]
+```
+
+After cleaning, `r nrow(plot_df)` people have both a bedtime group and a full PHQ-9 score. Night owls have an average score of `r gs("Late", "mean_phq9")`, compared with `r gs("Early", "mean_phq9")` for early birds and `r gs("Middle", "mean_phq9")` for the middle group. Without the sleep question the pattern stays the same (`r gs("Late", "mean_nosleep")` for night owls, compared with `r gs("Early", "mean_nosleep")` and `r gs("Middle", "mean_nosleep")`). So the difference is not caused by the sleep question.
+
+### Group sizes
+
+The groups are not the same size. This is not a problem, because I compare averages and percentages, not totals. The smallest group still has `r min(group_summary$n)` people. The last column shows how many people sleep 7 to 8 hours on weekdays. I use this smaller sample in section 5.
+
+```{r}
+plot_df |>
+  group_by(sleep_group) |>
+  summarise(
+    all_n     = n(),
+    sleep_7_8 = sum(sld012 >= 7 & sld012 <= 8, na.rm = TRUE)
+  ) |>
+  mutate(
+    bedtime = c(Early = "before 22:00", Middle = "22:00 - 23:59",
+                Late = "midnight or later")[as.character(sleep_group)],
+    share   = paste0(round(100 * all_n / sum(all_n), 1), "%")
+  ) |>
+  select(Group = sleep_group, Bedtime = bedtime,
+         `Participants (n)` = all_n, `Share` = share,
+         `Sleep 7-8 hours (n)` = sleep_7_8)
+```
+
+## 4. Exploring the Data
+
+### When do people go to bed?
+
+Most people go to bed between 22:00 and midnight. About `r round(100 * mean(plot_df$sleep_group == "Late"))`% go to bed after midnight.
+
+```{r}
+plot_df |>
+  mutate(bed_hour = floor(bed)) |>
+  filter(bed_hour >= 19, bed_hour <= 27) |>       # 19:00 to 03:59
+  count(bed_hour, sleep_group) |>
+  ggplot(aes(x = bed_hour, y = n, fill = sleep_group)) +
+  geom_col(width = 0.8) +
+  scale_x_continuous(breaks = 19:27, labels = sprintf("%02d:00", (19:27) %% 24)) +
+  scale_fill_manual(values = group_colors,
+                    labels = c(Early = "Early birds", Middle = "Middle", Late = "Night owls")) +
+  labs(title = "When do people go to bed on weekdays?",
+       x = "Bedtime (hour)", y = "Number of people", fill = "Group",
+       caption = "Data: CDC NHANES, August 2021 - August 2023.") +
+  theme_minimal(base_size = 13) +
+  theme(plot.title.position = "plot")
+```
+
+### Symptom score by bedtime hour
+
+This chart shows the average PHQ-9 score for each bedtime hour. The 19:00 and 03:00 bars are based on fewer people, so they are less certain than the others.
+
+```{r}
+hourly <- plot_df |>
+  mutate(bed_hour = floor(bed)) |>
+  filter(bed_hour >= 19, bed_hour <= 27) |>
+  group_by(bed_hour, sleep_group) |>
+  summarise(n = n(), mean = mean(phq9), .groups = "drop")
+
+ggplot(hourly, aes(x = bed_hour, y = mean, fill = sleep_group)) +
+  geom_col(width = 0.8) +
+  geom_text(aes(label = round(mean, 1)), vjust = -0.4, size = 3.5) +
+  scale_x_continuous(breaks = 19:27, labels = sprintf("%02d:00", (19:27) %% 24)) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.1))) +
+  scale_fill_manual(values = group_colors,
+                    labels = c(Early = "Early birds", Middle = "Middle", Late = "Night owls")) +
+  labs(title = "Symptom scores rise steeply after midnight",
+       x = "Weekday bedtime (hour)", y = "Mean PHQ-9 score (higher = worse)",
+       fill = "Group",
+       caption = "Data: CDC NHANES, August 2021 - August 2023.") +
+  theme_minimal(base_size = 13) +
+  theme(plot.title.position = "plot")
+```
+
+```{r}
+#| echo: false
+low_hour  <- hourly$bed_hour[which.min(hourly$mean)]
+high_hour <- hourly$bed_hour[which.max(hourly$mean)]
+fmt_hour  <- function(h) sprintf("%02d:00", h %% 24)
+after_midnight <- hourly |> filter(bed_hour >= 24) |> arrange(bed_hour)
+rises_each_hour <- all(diff(after_midnight$mean) > 0)
+```
+
+The lowest average score is at `r fmt_hour(low_hour)` (`r round(min(hourly$mean), 1)`) and the highest is at `r fmt_hour(high_hour)` (`r round(max(hourly$mean), 1)`). `r if (rises_each_hour) "After midnight, the score goes up with each later hour." else "After midnight, the scores are higher than before midnight, but they do not rise with every single hour."`
+
+### How severe are the symptoms?
+
+Each bar shows one group as 100%, split by PHQ-9 level. The bold number is the share with moderate or worse symptoms (a score of 10 or more).
+
+```{r}
+sev_df <- plot_df |>
+  mutate(severity = cut(phq9, breaks = c(-Inf, 4, 9, 14, 19, Inf),
+                        labels = c("None (0-4)", "Mild (5-9)", "Moderate (10-14)",
+                                   "Moderately severe (15-19)", "Severe (20-27)")))
+
+lab_df <- plot_df |>
+  group_by(sleep_group) |>
+  summarise(n = n(), mod = mean(phq9 >= 10))
+
+ggplot(sev_df, aes(x = sleep_group, fill = severity)) +
+  geom_bar(position = "fill", width = 0.6) +
+  geom_text(data = lab_df, inherit.aes = FALSE,
+            aes(x = sleep_group, y = mod, label = paste0(round(100 * mod), "%")),
+            vjust = -0.5, fontface = "bold", size = 4.5) +
+  scale_x_discrete(labels = group_labels) +
+  scale_y_continuous(labels = scales::percent) +
+  scale_fill_brewer(palette = "Blues") +
+  labs(title = "Night owls are more likely to have moderate or severe symptoms",
+       subtitle = "Bold numbers: share with moderate or worse symptoms (PHQ-9 >= 10)",
+       x = "Weekday bedtime", y = "Share of group", fill = "PHQ-9 level",
+       caption = paste0("Group sizes: Early birds n = ", lab_df$n[lab_df$sleep_group == "Early"],
+                        ", Middle n = ", lab_df$n[lab_df$sleep_group == "Middle"],
+                        ", Night owls n = ", lab_df$n[lab_df$sleep_group == "Late"], ".",
+                        "\nData: CDC NHANES, August 2021 - August 2023.")) +
+  theme_minimal(base_size = 13) +
+  theme(plot.title.position   = "plot",
+        plot.caption.position = "plot",
+        plot.caption          = element_text(hjust = 0, size = 10))
+```
+
+```{r}
+#| echo: false
+mod_pct   <- function(group) round(100 * lab_df$mod[lab_df$sleep_group == group], 1)
+mod_ratio <- round(lab_df$mod[lab_df$sleep_group == "Late"] /
+                   lab_df$mod[lab_df$sleep_group == "Middle"], 1)
+```
+
+`r mod_pct("Late")`% of night owls have moderate or worse symptoms, compared with `r mod_pct("Early")`% of early birds and `r mod_pct("Middle")`% of the middle group. For night owls, this share is `r mod_ratio` times as high as for the middle group.
+
+### Which problems are more common?
+
+In my proposal I said I wanted to look at mood, energy and concentration. This chart shows four PHQ-9 questions and the share of people who had each problem on more than half the days (a score of 2 or 3). The question labels come from the CDC pages I scraped in section 1.
+
+```{r}
+focus_items <- c("dpq020", "dpq040", "dpq070", "dpq010")   # mood, energy, concentration, interest
+group_n <- count(plot_df, sleep_group)
+
+item_pct <- plot_df |>
+  pivot_longer(all_of(focus_items), names_to = "variable", values_to = "score") |>
+  filter(!is.na(score)) |>
+  group_by(variable, sleep_group) |>
+  summarise(pct = 100 * mean(score >= 2), .groups = "drop") |>   # 2 = more than half the days
+  left_join(dpq_codebook, by = "variable")                      # labels scraped from CDC
+
+item_pct |>
+  mutate(label = str_wrap(label, 18)) |>
+  ggplot(aes(x = sleep_group, y = pct, fill = sleep_group)) +
+  geom_col(width = 0.7, show.legend = FALSE) +
+  geom_text(aes(label = paste0(round(pct), "%")), vjust = -0.4, size = 3.8) +
+  facet_wrap(~ label, nrow = 1) +
+  scale_x_discrete(labels = c(Early = "Early\nbirds", Middle = "Middle", Late = "Night\nowls")) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.15))) +
+  scale_fill_manual(values = group_colors) +
+  labs(title = "Night owls struggle more with mood, energy and focus",
+       subtitle = "% who had the problem on more than half the days in the past 2 weeks",
+       x = NULL, y = NULL,
+       caption = paste0("Group sizes: Early birds n = ", group_n$n[group_n$sleep_group == "Early"],
+                        ", Middle n = ", group_n$n[group_n$sleep_group == "Middle"],
+                        ", Night owls n = ", group_n$n[group_n$sleep_group == "Late"], ".",
+                        "\nData: CDC NHANES, August 2021 - August 2023.",
+                        "\n", label_note)) +
+  theme_minimal(base_size = 13) +
+  theme(plot.title.position   = "plot",
+        plot.caption.position = "plot",
+        plot.caption          = element_text(hjust = 0, size = 10))
+```
+
+```{r}
+#| echo: false
+item_diff <- item_pct |>
+  select(variable, label, sleep_group, pct) |>
+  pivot_wider(names_from = sleep_group, values_from = pct) |>
+  mutate(diff = Late - Middle, ratio = Late / Middle)
+top_item <- item_diff |> slice_max(diff, n = 1)
+```
+
+`r if (all(item_diff$ratio > 1)) "For all four problems, night owls have a higher share than the middle group," else "Night owls do not have a higher share for every problem. Compared with the middle group, their share is"` between `r round(min(item_diff$ratio), 1)` and `r round(max(item_diff$ratio), 1)` times as high. The biggest gap is for "`r top_item$label`" (`r round(top_item$Late)`% of night owls compared with `r round(top_item$Middle)`% of the middle group).
+
+## 5. Same Sleep Duration, Different Bedtime
+
+The charts above include everyone, no matter how long they sleep. But night owls might simply sleep less, and short sleep could be the real reason for their higher scores. To get closer to my question, this chart only includes people who sleep 7 to 8 hours on weekdays.
+
+```{r}
+same_sleep <- plot_df |>
+  filter(sld012 >= 7, sld012 <= 8) |>
+  group_by(sleep_group) |>
+  summarise(n = n(), mean = mean(phq9))
+
+ggplot(same_sleep, aes(x = sleep_group, y = mean, fill = sleep_group)) +
+  geom_col(width = 0.6, show.legend = FALSE) +
+  geom_text(aes(label = round(mean, 1)), vjust = -0.5, size = 5) +
+  scale_x_discrete(labels = group_labels) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.15))) +
+  scale_fill_manual(values = group_colors) +
+  labs(title = "Same sleep duration, different bedtime",
+       subtitle = "Comparing three bedtime groups with the same sleep duration (7-8 hours)",
+       x = "Weekday bedtime", y = "Mean PHQ-9 score (higher = worse)",
+       caption = paste0("Group sizes: Early birds n = ", same_sleep$n[same_sleep$sleep_group == "Early"],
+                        ", Middle n = ", same_sleep$n[same_sleep$sleep_group == "Middle"],
+                        ", Night owls n = ", same_sleep$n[same_sleep$sleep_group == "Late"], ".",
+                        "\nData: CDC NHANES, August 2021 - August 2023.")) +
+  theme_minimal(base_size = 13) +
+  theme(plot.title.position   = "plot",
+        plot.caption.position = "plot",
+        plot.caption          = element_text(hjust = 0, size = 10))
+```
+
+```{r}
+#| echo: false
+ss <- function(group) round(same_sleep$mean[same_sleep$sleep_group == group], 1)
+```
+
+Among people who sleep 7 to 8 hours, night owls have an average score of `r ss("Late")`, compared with `r ss("Early")` for early birds and `r ss("Middle")` for the middle group.
+
+## 6. Statistical Test: Regression
+
+To test my question properly, I use linear regression. I compare two models:
+
+-   **Model 1:** PHQ-9 score explained by bedtime group, age and gender.
+-   **Model 2:** the same, plus weekday sleep hours.
+
+If the night owl difference stays in Model 2, it means the difference is not just about sleeping less. I use the middle group as the reference, because it is the largest group, so each estimate shows how much higher or lower that group's score is compared with the middle group.
+
+```{r}
+reg_df <- plot_df |>
+  filter(!is.na(sld012)) |>
+  mutate(sleep_group = relevel(sleep_group, ref = "Middle"))
+
+m1 <- lm(phq9 ~ sleep_group + ridageyr + riagendr, data = reg_df)
+m2 <- lm(phq9 ~ sleep_group + sld012 + ridageyr + riagendr, data = reg_df)
+
+tidy(m1, conf.int = TRUE) |> mutate(across(where(is.numeric), ~ round(.x, 3)))
+tidy(m2, conf.int = TRUE) |> mutate(across(where(is.numeric), ~ round(.x, 3)))
+```
+
+```{r}
+#| echo: false
+est <- function(model, term, col = "estimate") {
+  t <- tidy(model, conf.int = TRUE)
+  round(t[[col]][t$term == term], 2)
+}
+pval <- function(model, term) {
+  t <- tidy(model)
+  t$p.value[t$term == term]
+}
+ptxt <- function(model, term) {
+  p <- pval(model, term)
+  if (p < 0.001) "p < 0.001" else paste0("p = ", round(p, 3))
+}
+sig <- function(model, term) pval(model, term) < 0.05
+
+# Gender term name and reference group, read from the model itself
+gender_term  <- grep("^riagendr", tidy(m2)$term, value = TRUE)[1]
+gender_other <- sub("^riagendr", "", gender_term)
+gender_ref   <- setdiff(unique(as.character(reg_df$riagendr)), gender_other)[1]
+late_change  <- abs(est(m1, "sleep_groupLate") - est(m2, "sleep_groupLate"))
+```
+
+In Model 1, night owls score `r est(m1, "sleep_groupLate")` points higher than the middle group of the same age and gender (`r ptxt(m1, "sleep_groupLate")`). In Model 2, after adding sleep hours, the difference is `r est(m2, "sleep_groupLate")` points (95% CI `r est(m2, "sleep_groupLate", "conf.low")` to `r est(m2, "sleep_groupLate", "conf.high")`, `r ptxt(m2, "sleep_groupLate")`). Adding sleep hours changes the night owl estimate by `r late_change` points. Sleep hours on their own have an estimate of `r est(m2, "sld012")` (`r ptxt(m2, "sld012")`). Early birds are `r if (sig(m2, "sleep_groupEarly")) "slightly different from" else "not significantly different from"` the middle group (estimate `r est(m2, "sleep_groupEarly")`, `r ptxt(m2, "sleep_groupEarly")`).
+
+`r if (est(m2, "sleep_groupLate") > 0 && sig(m2, "sleep_groupLate")) "This is the answer to my question: among people of the same age and gender who sleep the same number of hours, the ones who go to bed after midnight have worse well-being scores." else "So in this model, going to bed after midnight is not clearly linked to worse well-being once sleep hours, age and gender are taken into account."`
+
+Age and gender also matter. In Model 2, each extra year of age changes the score by `r est(m2, "ridageyr")` points, so older people have `r if (est(m2, "ridageyr") < 0) "lower" else "higher"` scores. The `r tolower(gender_other)` group scores `r abs(est(m2, gender_term))` points `r if (est(m2, gender_term) < 0) "lower" else "higher"` than the `r tolower(gender_ref)` group, which is the reference group for gender.
+
+## 7. Replication with an Older NHANES Cycle
+
+One result from one dataset can be a coincidence. To check this, I repeat the same steps and the same Model 2 with the 2017 to March 2020 NHANES cycle, which was collected before the pandemic and has the same questions. I put the cleaning steps in a function so I can use them on the new data.
+
+```{r}
+sleep_p <- nhanes("P_SLQ")
+mood_p  <- nhanes("P_DPQ", translated = FALSE)
+demo_p  <- nhanes("P_DEMO")
+
+nhanes_p <- demo_p |>
+  select(SEQN, RIDAGEYR, RIAGENDR) |>
+  inner_join(sleep_p, by = "SEQN") |>
+  inner_join(mood_p,  by = "SEQN") |>
+  rename_with(tolower)
+
+prepare <- function(df) {
+  df |>
+    mutate(
+      hour   = as.numeric(str_extract(slq300, "^\\d{1,2}")),
+      minute = as.numeric(str_extract(slq300, "(?<=:)\\d{2}")),
+      bed    = hour + minute / 60,
+      bed    = if_else(bed < 12, bed + 24, bed),
+      sleep_group = case_when(
+        bed >= 18 & bed < 22 ~ "Early",
+        bed >= 22 & bed < 24 ~ "Middle",
+        bed >= 24 & bed < 36 ~ "Late"
+      ),
+      sleep_group = factor(sleep_group, levels = c("Middle", "Early", "Late")),
+      across(all_of(dpq_items), ~ if_else(.x %in% 0:3, .x, NA_real_)),
+      phq9 = rowSums(across(all_of(dpq_items)))
+    ) |>
+    filter(!is.na(sleep_group), !is.na(phq9), !is.na(sld012))
+}
+
+reg_p <- prepare(nhanes_p)
+count(reg_p, sleep_group)
+
+m2_p <- lm(phq9 ~ sleep_group + sld012 + ridageyr + riagendr, data = reg_p)
+
+bind_rows(
+  tidy(m2,   conf.int = TRUE) |> mutate(cycle = "2021-2023"),
+  tidy(m2_p, conf.int = TRUE) |> mutate(cycle = "2017-2020")
+) |>
+  filter(str_detect(term, "sleep_group")) |>
+  select(cycle, term, estimate, conf.low, conf.high, p.value) |>
+  mutate(across(where(is.numeric), ~ round(.x, 3)))
+```
+
+In the older cycle, night owls score `r est(m2_p, "sleep_groupLate")` points higher than the middle group with the same sleep hours, age and gender (`r ptxt(m2_p, "sleep_groupLate")`). For comparison, the estimate in 2021 to 2023 was `r est(m2, "sleep_groupLate")` points. `r if (est(m2_p, "sleep_groupLate") > 0 && sig(m2_p, "sleep_groupLate")) "The older cycle shows a positive and significant difference in the same direction, so the main result holds in a different group of people and a different time period." else "The older cycle does not show a clear positive difference, so the main result is not confirmed in this second cycle."`
+
+For early birds, the difference from the middle group is `r est(m2_p, "sleep_groupEarly")` points in 2017 to 2020 (`r ptxt(m2_p, "sleep_groupEarly")`) and `r est(m2, "sleep_groupEarly")` points in 2021 to 2023 (`r ptxt(m2, "sleep_groupEarly")`). `r if (sig(m2_p, "sleep_groupEarly") != sig(m2, "sleep_groupEarly")) "This small difference is significant in only one of the two cycles, so I do not draw a conclusion from it." else "This difference is small compared with the night owl difference."`
+
+```{r}
+cycle_pct <- bind_rows(
+  reg_df |> select(sleep_group, phq9) |> mutate(cycle = "2021-2023"),
+  reg_p  |> select(sleep_group, phq9) |> mutate(cycle = "2017-2020")
+) |>
+  mutate(sleep_group = factor(sleep_group, levels = c("Early", "Middle", "Late")),
+         cycle = factor(cycle, levels = c("2017-2020", "2021-2023"))) |>
+  group_by(cycle, sleep_group) |>
+  summarise(pct = 100 * mean(phq9 >= 10), .groups = "drop")
+
+ggplot(cycle_pct, aes(x = sleep_group, y = pct, fill = cycle)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.7) +
+  geom_text(aes(label = paste0(round(pct, 1), "%")),
+            position = position_dodge(width = 0.8), vjust = -0.4, size = 3.5) +
+  scale_x_discrete(labels = group_labels) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.1))) +
+  scale_fill_manual(values = c("2017-2020" = "grey65", "2021-2023" = "#2C3E73")) +
+  labs(title = "Night owls report more depressive symptoms in both NHANES cycles",
+       x = "Weekday bedtime", y = "% with PHQ-9 >= 10", fill = "NHANES cycle",
+       caption = "Data: CDC NHANES, 2017 - March 2020 and August 2021 - August 2023.") +
+  theme_minimal(base_size = 13) +
+  theme(plot.title.position = "plot")
+```
+
+```{r}
+#| echo: false
+all_higher <- cycle_pct |>
+  pivot_wider(names_from = cycle, values_from = pct) |>
+  summarise(all(`2021-2023` > `2017-2020`)) |>
+  pull()
+```
+
+`r if (all_higher) "In this chart, every group has a higher rate in 2021 to 2023 than in 2017 to 2020." else "In this chart, most groups have a higher rate in 2021 to 2023 than in 2017 to 2020."` This fits with reports that depressive symptoms increased after the pandemic, but the two cycles used different sampling methods, so I see this only as an observation.
+
+## Conclusion
+
+Going to bed after midnight is linked to worse mental well-being, and this is not only because night owls sleep less. People who go to bed after midnight have higher PHQ-9 scores than people who go to bed between 22:00 and midnight, even when they are the same age and gender and sleep the same number of hours. The share of night owls with moderate or worse symptoms is `r mod_ratio` times as high as in the middle group, and night owls more often have problems with mood, energy, interest and concentration. The same pattern appears in two different NHANES cycles. Going to bed early, before 22:00, did not show a clear benefit compared with the middle group.
+
+## Limitations
+
+-   **No cause and effect.** The data was collected at one point in time. Going to bed late might make people feel worse, but feeling depressed might also make people go to bed later.
+-   **Self-reported data.** People reported their usual bedtime and sleep hours themselves, and they may round or misremember them. As my professor suggested, data from wearable sleep trackers would be more accurate. NHANES collected wrist accelerometer data in its 2011 to 2014 cycles, which could be used in a future project.
+-   **Survey weights.** NHANES oversamples some groups on purpose. I did not use survey weights, so my results describe the people in the sample, not the whole U.S. population.
+-   **Small groups at the edges.** Very early (19:00) and very late (03:00) bedtimes are based on fewer people.
+-   **Sleep hours as a straight line.** In the regression, sleep hours are entered as a straight line. Both very short and very long sleep can be linked to worse mood, and a straight line cannot show this.
+-   **Weekdays only.** I only used weekday bedtimes. Weekend sleep might tell a different story.
+-   **Internet connection.** The code downloads the NHANES files and reads the CDC documentation pages when it runs, so it needs an internet connection. If the CDC pages cannot be reached, the code uses a saved copy of the question labels.
+
+## Changes from the Proposal
+
+In my proposal I planned to use the CDC PLACES API for county-level data on short sleep and mental distress. When I looked at the data, I found that PLACES only measures how long people sleep, not when they go to bed, so it could not help answer my question. Instead, I repeated my analysis with a second NHANES cycle, and I used web scraping of the CDC documentation pages as my second type of data source.
+
+## Features Not Covered in Class
+
+-   Downloading government survey data directly into R with the `nhanesA` package.
+-   Scraping question labels from the CDC website with `rvest` and using them in charts.
+-   A database connection that falls back from PostgreSQL to SQLite, so the code runs on any computer.
+-   Replicating the main result with a second, independent data cycle.
+
+## References
+
+Centers for Disease Control and Prevention, National Center for Health Statistics. National Health and Nutrition Examination Survey (NHANES), August 2021 - August 2023 and 2017 - March 2020. https://wwwn.cdc.gov/nchs/nhanes/
+
+Di, H., Guo, Y., Daghlas, I., Wang, L., Liu, G., Pan, A., Liu, L., & Shan, Z. (2022). Evaluation of sleep habits and disturbances among US adults, 2017-2020. *JAMA Network Open, 5*(11), e2240788.
+
+Kroenke, K., Spitzer, R. L., & Williams, J. B. W. (2001). The PHQ-9: Validity of a brief depression severity measure. *Journal of General Internal Medicine, 16*(9), 606-613. https://doi.org/10.1046/j.1525-1497.2001.016009606.x
+
+Yin, J., Wang, H., Li, S., Zhao, L., You, Y., Yang, J., & Liu, Y. (2023). Nonlinear relationship between sleep midpoint and depression symptoms: A cross-sectional study of US adults. *BMC Psychiatry, 23*, 671. https://doi.org/10.1186/s12888-023-05130-y
+
+```{r}
+#| include: false
+dbDisconnect(con)
+```
